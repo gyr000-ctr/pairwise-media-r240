@@ -329,6 +329,156 @@ pub fn baseline(data: &[u8], out: &mut [ColStat]) -> Result<Report, Code> {
 
 /// 返回整块汇总，并把每列统计写进 out（长度必须不小于列数）。
 /// 错误码见 Code；未知类型与非有限双精度列按跳过处理，编号只用于计数口径。
+///
+/// 定位：现状实现把整列展开成 `Vec<f64>`、再逐值 `format!`/`parse` 归一化、再补偿
+/// 累加；本实现直接在原始小端载荷上流式累加，全程只借用 `data` 与调用方给的 `out`，
+/// 不分配堆内存，逐列各自复位。
+///
+/// 精度口径与只读参照对齐：
+/// - 整型列在 `i128` 里精确累加，最后一次舍入到 `f64`（不随列数漂移）；载荷宽度与
+///   行数一致，故同一列结论也等于在 `f64` 里精确累加（行数 ≤ 2^20、每项 ≤ 2^31）。
+/// - 双精度列用 Neumaier 补偿求和。参照里的 `format!`/`parse` 归一化对 `f64` 恒为
+///   恒等（Display 的十进制往返逐位可逆），故这里直接对原值求和即为同一口径。
+/// - 双精度列只要含 NaN / ±∞ 即整列跳过并计数，不计入 `count` 与合计。
+///
+/// 全局合计：整型列以 `i128` 精确累加后再一次性舍入，列数增加不会引入额外舍入；
+/// 双精度列以其列合计走同一条补偿路径。两者口径一致、无漂移。
 pub fn scan(data: &[u8], out: &mut [ColStat]) -> Result<Report, Code> {
-    todo!()
+    let (ncols, rows) = header(data)?;
+    if out.len() < ncols as usize {
+        return Err(Code::OutBufferTooSmall);
+    }
+    let rows_n = rows as usize;
+
+    let mut total = 0.0f64; // 双精度列合计的补偿累加器
+    let mut tcomp = 0.0f64;
+    let mut isum: i128 = 0; // 整型列合计：精确，最后一次性舍入
+    let mut gmin = f64::INFINITY;
+    let mut gmax = f64::NEG_INFINITY;
+    let mut cols = 0u32;
+    let mut skipped = 0u32;
+
+    let end = walk(data, ncols, 24, |idx, col, len| {
+        let w = width_of(col.kind);
+        if w == 0 {
+            skipped += 1;
+            out[idx] = ColStat::EMPTY;
+            return Ok(());
+        }
+        if len as usize != rows_n * w {
+            return Err(Code::LengthMismatch);
+        }
+        let body = col.body;
+
+        if w == 8 {
+            // 双精度：先整体校验有限性，含 NaN/∞ 则整列跳过。
+            let mut mn = f64::INFINITY;
+            let mut mx = f64::NEG_INFINITY;
+            let mut s = 0.0f64;
+            let mut c = 0.0f64;
+            let mut p = 0;
+            while p < body.len() {
+                let mut w8 = [0u8; 8];
+                w8.copy_from_slice(&body[p..p + 8]);
+                let v = f64::from_le_bytes(w8);
+                if !v.is_finite() {
+                    skipped += 1;
+                    out[idx] = ColStat::EMPTY;
+                    return Ok(());
+                }
+                kahan(&mut s, &mut c, v);
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+                p += 8;
+            }
+            let sum = s + c;
+            kahan(&mut total, &mut tcomp, sum);
+            if mn < gmin {
+                gmin = mn;
+            }
+            if mx > gmax {
+                gmax = mx;
+            }
+            out[idx] = ColStat { kind: col.kind, count: rows_n as u64, sum, min: mn, max: mx };
+            cols += 1;
+            return Ok(());
+        }
+
+        // 整型：按宽度逐项读入 i128 精确累加，同时跟踪最值。
+        let mut acc: i128 = 0;
+        let mut mn: i64 = i64::MAX;
+        let mut mx: i64 = i64::MIN;
+        match w {
+            1 => {
+                for &b in body {
+                    let v = (b as i8) as i64;
+                    acc += v as i128;
+                    if v < mn {
+                        mn = v;
+                    }
+                    if v > mx {
+                        mx = v;
+                    }
+                }
+            }
+            2 => {
+                let mut p = 0;
+                while p < body.len() {
+                    let v = i16::from_le_bytes([body[p], body[p + 1]]) as i64;
+                    acc += v as i128;
+                    if v < mn {
+                        mn = v;
+                    }
+                    if v > mx {
+                        mx = v;
+                    }
+                    p += 2;
+                }
+            }
+            _ => {
+                let mut p = 0;
+                while p < body.len() {
+                    let v = i32::from_le_bytes(
+                        [body[p], body[p + 1], body[p + 2], body[p + 3]],
+                    ) as i64;
+                    acc += v as i128;
+                    if v < mn {
+                        mn = v;
+                    }
+                    if v > mx {
+                        mx = v;
+                    }
+                    p += 4;
+                }
+            }
+        }
+        isum += acc;
+        let sum = acc as f64; // 单列：精确整数和一次性舍入
+        let mnf = mn as f64;
+        let mxf = mx as f64;
+        if mnf < gmin {
+            gmin = mnf;
+        }
+        if mxf > gmax {
+            gmax = mxf;
+        }
+        out[idx] = ColStat { kind: col.kind, count: rows_n as u64, sum, min: mnf, max: mxf };
+        cols += 1;
+        Ok(())
+    })?;
+    if end != data.len() {
+        return Err(Code::LengthMismatch);
+    }
+
+    // 全局合计：整数部分精确累加后并入补偿器（isum 至多 4096 * 2^20 * 2^31，远低于 f64 精度阈）。
+    let itot = isum as f64;
+    let mut tot = 0.0f64;
+    let mut tc = 0.0f64;
+    kahan(&mut tot, &mut tc, itot);
+    kahan(&mut tot, &mut tc, total + tcomp);
+    Ok(Report { rows, cols, skipped, total: tot + tc, min: gmin, max: gmax })
 }
